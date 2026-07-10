@@ -53,6 +53,21 @@ section{margin-bottom:56px}
 .badge{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:4px;
   background:var(--brass-dim);color:var(--brass);border:1px solid rgba(200,162,75,.3)}
 .chart{width:100%}
+.skeleton-state{height:100%;min-height:96px;display:flex;flex-direction:column;justify-content:center;gap:14px;
+  border:1px dashed rgba(126,139,163,.28);border-radius:8px;
+  background:linear-gradient(180deg,rgba(16,24,40,.72),rgba(13,21,36,.88));padding:18px;color:var(--muted)}
+.skeleton-head{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--brass);font-weight:700}
+.skeleton-badge{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:4px;
+  background:rgba(200,162,75,.1);border:1px solid rgba(200,162,75,.26)}
+.skeleton-copy{font-size:11.5px;color:var(--faint)}
+.skeleton-lines{display:grid;gap:8px}
+.skeleton-line{height:9px;border-radius:6px;background:linear-gradient(90deg,rgba(126,139,163,.12),rgba(126,139,163,.26),rgba(126,139,163,.12));
+  background-size:220% 100%;animation:skeletonPulse 1.5s ease-in-out infinite}
+.skeleton-line:nth-child(2){width:76%}.skeleton-line:nth-child(3){width:58%}
+.pending{border-style:dashed;background:rgba(13,21,36,.72)}
+.sp-tile.pending .px,.kpi.pending .v{color:var(--muted)}
+.pending .cmt,.kpi.pending .d{color:var(--faint)}
+@keyframes skeletonPulse{0%{background-position:120% 0}100%{background-position:-120% 0}}
 
 /* 등락 색 (한국 관습: 상승 적 / 하락 청) */
 .up{color:var(--up)} .down{color:var(--down)} .flat{color:var(--flat)}
@@ -118,7 +133,7 @@ footer .in{max-width:1400px;margin:0 auto;line-height:1.8}
 /* ── 등장 애니메이션 ────────────────── */
 .reveal{opacity:0;transform:translateY(14px);transition:opacity .55s ease,transform .55s ease}
 .reveal.on{opacity:1;transform:none}
-@media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none;transition:none}.dot{animation:none}}
+@media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none;transition:none}.dot,.skeleton-line{animation:none}}
 
 /* ── 반응형 ────────────────────────── */
 @media (max-width:1080px){
@@ -388,11 +403,17 @@ function deepMerge(def,src){
 function sameLen(o,keys){if(!isObj(o))return false;
   const lens=keys.map(k=>Array.isArray(o[k])?o[k].length:0);
   return lens.every(Boolean)&&new Set(lens).size===1;}
+function degradedSet(raw){
+  return new Set(Array.isArray(raw?.degraded_sources)?raw.degraded_sources:[]);
+}
 function mergeRows(defRows,srcRows,key='id'){
   const map=new Map((Array.isArray(srcRows)?srcRows:[]).filter(isObj).map(r=>[r[key],r]));
   return defRows.map(def=>{
-    const row=deepMerge(def,map.get(def[key]));
-    if(typeof row.px!=='number')row.px=def.px;
+    const src=map.get(def[key]);
+    const row=deepMerge(def,src);
+    const explicitPending=src&&'px' in src&&src.px==null;
+    if(explicitPending)row.px=null;
+    if(!explicitPending&&typeof row.px!=='number')row.px=def.px;
     if(typeof row.chg!=='number')row.chg=def.chg;
     if(!hasList(row.spark))row.spark=def.spark;
     return row;
@@ -400,19 +421,34 @@ function mergeRows(defRows,srcRows,key='id'){
 }
 function normalizeHourly(raw){
   const h=deepMerge(MOCK.hourly,raw||{});
+  const degraded=degradedSet(raw);
   h.tickers=mergeRows(MOCK.hourly.tickers,h.tickers);
   h.leads=mergeRows(MOCK.hourly.leads,h.leads);
   if(!hasList(h.macro))h.macro=structuredClone(MOCK.hourly.macro);
+  if(!raw||!hasList(raw.tickers))MOCK.hourly.tickers.forEach(t=>degraded.add(t.id));
+  if(!raw||!hasList(raw.leads))MOCK.hourly.leads.forEach(t=>degraded.add(t.id));
+  h._degraded=degraded;
   return h;
 }
 function normalizeDaily(raw){
   const d=deepMerge(MOCK.daily,raw||{});
-  if(!sameLen(d.flow,['dates','foreign','inst','indiv','pension','fhold']))d.flow=structuredClone(MOCK.daily.flow);
-  if(!sameLen(d.export,['labels','yoy','semi','kospi']))d.export=structuredClone(MOCK.daily.export);
-  if(!isObj(d.breadth)||!hasList(d.breadth.adr)||!hasList(d.breadth.hi52)||!hasList(d.breadth.lo52))d.breadth=structuredClone(MOCK.daily.breadth);
-  if(!sameLen(d.valuation,['dates','pbr']))d.valuation=structuredClone(MOCK.daily.valuation);
-  if(!hasList(d.sectors))d.sectors=structuredClone(MOCK.daily.sectors);
-  if(!sameLen(d.risk,['dates','margin','short_ratio','vkospi']))d.risk=structuredClone(MOCK.daily.risk);
+  const degraded=degradedSet(raw);
+  const valid={
+    flow:v=>sameLen(v,['dates','foreign','inst','indiv','pension','fhold']),
+    export:v=>sameLen(v,['labels','yoy','semi','kospi']),
+    breadth:v=>isObj(v)&&hasList(v.adr)&&hasList(v.hi52)&&hasList(v.lo52),
+    valuation:v=>sameLen(v,['dates','pbr'])&&['pbr_now','pbr_pctile','per_now','per_avg','div_now','div_avg'].every(k=>typeof v[k]==='number'),
+    sectors:v=>hasList(v),
+    risk:v=>sameLen(v,['dates','margin','short_ratio','vkospi'])
+  };
+  Object.entries(valid).forEach(([key,ok])=>{if(!raw||!ok(raw[key]))degraded.add(key);});
+  if(!valid.flow(d.flow))d.flow=structuredClone(MOCK.daily.flow);
+  if(!valid.export(d.export))d.export=structuredClone(MOCK.daily.export);
+  if(!valid.breadth(d.breadth))d.breadth=structuredClone(MOCK.daily.breadth);
+  if(!valid.valuation(d.valuation))d.valuation=structuredClone(MOCK.daily.valuation);
+  if(!valid.sectors(d.sectors))d.sectors=structuredClone(MOCK.daily.sectors);
+  if(!valid.risk(d.risk))d.risk=structuredClone(MOCK.daily.risk);
+  d._degraded=degraded;
   return d;
 }
 async function loadJSON(path){try{const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw 0;return await r.json();}catch(e){return null;}}
@@ -450,6 +486,15 @@ function sparkOpt(data,color){return{animationDuration:900,grid:{left:0,right:0,
   xAxis:{type:'category',show:false,data:data.map((_,i)=>i)},yAxis:{type:'value',show:false,min:'dataMin',max:'dataMax'},
   series:[{type:'line',data,symbol:'none',lineStyle:{width:1.5,color},
     areaStyle:{color:{type:'linear',x:0,y:0,x2:0,y2:1,colorStops:[{offset:0,color:color+'44'},{offset:1,color:color+'00'}]}}}]};}
+function isPending(data,key){return data?._degraded instanceof Set&&data._degraded.has(key);}
+function renderSkeleton(id,title='준비중',detail='실데이터 수집 대기 중입니다.'){
+  const el=document.getElementById(id);if(!el)return;
+  el.innerHTML=`<div class="skeleton-state">
+    <div class="skeleton-head"><span class="skeleton-badge">준비중</span><span>${title}</span></div>
+    <div class="skeleton-lines"><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line"></div></div>
+    <div class="skeleton-copy">${detail}</div>
+  </div>`;
+}
 
 /* ── 숫자 카운트업 ── */
 function countUp(el,target,dec){
@@ -465,16 +510,16 @@ function countUp(el,target,dec){
 function renderHero(h){
   const g=document.getElementById('hero-grid');
   h.tickers.forEach((t,i)=>{
-    const good = t.inv ? -t.chg : t.chg;             // VIX·환율 등 역방향 지표 처리
     const col = t.chg>0?C.up:t.chg<0?C.down:C.flat;
-    const card=document.createElement('div');card.className='tick';
+    const pending=isPending(h,t.id)||t.px==null;
+    const card=document.createElement('div');card.className=`tick${pending?' pending':''}`;
     card.style.setProperty('--tick-c',col);
     card.innerHTML=`<div class="nm">${t.name}</div>
-      <div class="px" data-v="${t.px}" data-d="${t.d??(t.px>1000?1:2)}">--</div>
-      <div class="chg ${cls(t.chg)}">${sign(t.chg)}${fmt(t.chg,2)}%</div>
-      <div class="spark" id="sp-${t.id}"></div>`;
+      <div class="px" data-v="${pending?'':t.px}" data-d="${t.d??(t.px>1000?1:2)}">--</div>
+      <div class="chg ${pending?'flat':cls(t.chg)}">${pending?'준비중':`${sign(t.chg)}${fmt(t.chg,2)}%`}</div>
+      <div class="spark" id="sp-${t.id}">${pending?'<div class="skeleton-line" style="margin-top:14px"></div>':''}</div>`;
     g.appendChild(card);
-    setTimeout(()=>{countUp(card.querySelector('.px'),t.px,+card.querySelector('.px').dataset.d);
+    if(!pending)setTimeout(()=>{countUp(card.querySelector('.px'),t.px,+card.querySelector('.px').dataset.d);
       mkChart('sp-'+t.id,sparkOpt(t.spark,col));},i*90);
   });
 }
@@ -482,6 +527,18 @@ function renderHero(h){
 /* ── Ⅱ 수급 ── */
 function renderFlow(d){
   const f=d.flow;
+  if(isPending(d,'flow')){
+    renderSkeleton('ch-flow','투자자별 수급 준비중','KRX 투자자별 순매수 데이터를 수집하는 중입니다.');
+    const k=document.getElementById('flow-kpis');
+    ['외국인 20일','기관 20일','개인 20일','연기금 20일'].forEach(l=>{
+      k.insertAdjacentHTML('beforeend',
+        `<div class="kpi pending"><div class="l">${l} 순매수</div>
+         <div class="v">--</div><div class="d">준비중</div></div>`);
+    });
+    document.getElementById('flow-note').textContent='실데이터 수급 수집이 완료되면 20일 누적 흐름으로 자동 갱신됩니다.';
+    renderSkeleton('ch-fhold','외국인 보유비중 준비중','외국인 시가총액 보유비중 데이터를 수집하는 중입니다.');
+    return;
+  }
   const cum=a=>{let s=0;return a.map(v=>+(s+=v));};
   mkChart('ch-flow',{
     animationDuration:1100,color:[C.up,'#7E8BA3',C.down,C.brass],
@@ -523,31 +580,36 @@ function renderFlow(d){
 /* ── Ⅲ 글로벌 ── */
 function renderGlobal(h,d){
   const e=d.export;
-  mkChart('ch-export',{
-    animationDuration:1200,
-    tooltip:{...tipBase,trigger:'axis'},
-    legend:{data:['수출 YoY','반도체 수출 YoY','KOSPI'],textStyle:{color:C.muted,fontSize:11},top:0},
-    grid:{left:44,right:52,top:30,bottom:24},
-    xAxis:{type:'category',data:e.labels,...axisBase,axisLabel:{...axisBase.axisLabel,interval:3}},
-    yAxis:[{type:'value',name:'%',...axisBase},{type:'value',...axisBase,splitLine:{show:false},axisLabel:{...axisBase.axisLabel}}],
-    series:[
-      {name:'수출 YoY',type:'bar',data:e.yoy,barWidth:'40%',
-       itemStyle:{color:p=>p.value>=0?C.up+'CC':C.down+'CC'}},
-      {name:'반도체 수출 YoY',type:'line',data:e.semi,symbol:'circle',symbolSize:4,
-       lineStyle:{width:2,color:C.brass}},
-      {name:'KOSPI',type:'line',yAxisIndex:1,data:e.kospi,symbol:'none',
-       lineStyle:{width:1.5,color:C.flat,type:'dashed'}}
-    ]});
+  if(isPending(d,'export')){
+    renderSkeleton('ch-export','수출 잠정치 준비중','관세청 수출입무역통계 데이터를 수집하는 중입니다.');
+  }else{
+    mkChart('ch-export',{
+      animationDuration:1200,
+      tooltip:{...tipBase,trigger:'axis'},
+      legend:{data:['수출 YoY','반도체 수출 YoY','KOSPI'],textStyle:{color:C.muted,fontSize:11},top:0},
+      grid:{left:44,right:52,top:30,bottom:24},
+      xAxis:{type:'category',data:e.labels,...axisBase,axisLabel:{...axisBase.axisLabel,interval:3}},
+      yAxis:[{type:'value',name:'%',...axisBase},{type:'value',...axisBase,splitLine:{show:false},axisLabel:{...axisBase.axisLabel}}],
+      series:[
+        {name:'수출 YoY',type:'bar',data:e.yoy,barWidth:'40%',
+         itemStyle:{color:p=>p.value>=0?C.up+'CC':C.down+'CC'}},
+        {name:'반도체 수출 YoY',type:'line',data:e.semi,symbol:'circle',symbolSize:4,
+         lineStyle:{width:2,color:C.brass}},
+        {name:'KOSPI',type:'line',yAxisIndex:1,data:e.kospi,symbol:'none',
+         lineStyle:{width:1.5,color:C.flat,type:'dashed'}}
+      ]});
+  }
   const lt=document.getElementById('lead-tiles');
   h.leads.forEach((t,i)=>{
     const col=t.chg>0?C.up:t.chg<0?C.down:C.flat;
+    const pending=isPending(h,t.id)||t.px==null;
     lt.insertAdjacentHTML('beforeend',
-     `<div class="sp-tile"><div class="h"><span class="nm">${t.name}</span>
-        <span class="px">${fmt(t.px,t.d??(t.px>1000?0:2))}</span></div>
-      <div class="chg ${cls(t.chg)}">${sign(t.chg)}${fmt(t.chg,2)}%</div>
-      <div class="spark" id="ld-${t.id}"></div>
-      <div class="cmt">${t.cmt}</div></div>`);
-    setTimeout(()=>mkChart('ld-'+t.id,sparkOpt(t.spark,col)),120+i*70);
+     `<div class="sp-tile${pending?' pending':''}"><div class="h"><span class="nm">${t.name}</span>
+        <span class="px">${pending?'--':fmt(t.px,t.d??(t.px>1000?0:2))}</span></div>
+      <div class="chg ${pending?'flat':cls(t.chg)}">${pending?'준비중':`${sign(t.chg)}${fmt(t.chg,2)}%`}</div>
+      <div class="spark" id="ld-${t.id}">${pending?'<div class="skeleton-line" style="margin-top:10px"></div>':''}</div>
+      <div class="cmt">${pending?'실데이터 수집 대기 중입니다.':t.cmt}</div></div>`);
+    if(!pending)setTimeout(()=>mkChart('ld-'+t.id,sparkOpt(t.spark,col)),120+i*70);
   });
   const mn=document.getElementById('macro-nums');
   h.macro.forEach(m=>{
@@ -561,6 +623,15 @@ function renderGlobal(h,d){
 /* ── Ⅳ 체력 ── */
 function renderBreadth(d){
   const b=d.breadth;
+  if(isPending(d,'breadth')){
+    renderSkeleton('ch-adr','ADR 준비중','개별 종목 등락비율 데이터를 수집하는 중입니다.');
+    renderSkeleton('ch-updown','상승/하락 종목 준비중','금일 종목별 상승·하락 집계를 수집하는 중입니다.');
+    renderSkeleton('ch-hilo','52주 신고가·신저가 준비중','신고가·신저가 종목 수를 수집하는 중입니다.');
+    document.getElementById('updown-note').textContent='시장 체력 데이터 준비중입니다.';
+    document.getElementById('hi52').textContent='--';
+    document.getElementById('lo52').textContent='--';
+    return;
+  }
   mkChart('ch-adr',{animationDuration:1000,
     tooltip:{...tipBase,trigger:'axis',valueFormatter:v=>fmt(v,1)},
     grid:{left:40,right:14,top:14,bottom:22},
@@ -597,6 +668,19 @@ function renderBreadth(d){
 /* ── Ⅴ 밸류에이션 ── */
 function renderValuation(d){
   const v=d.valuation, arr=[...v.pbr].sort((a,b)=>a-b);
+  if(isPending(d,'valuation')){
+    renderSkeleton('ch-pbr','밸류에이션 준비중','KOSPI PBR/PER/배당수익률 데이터를 수집하는 중입니다.');
+    ['v-pbr','v-per','v-div'].forEach(id=>{
+      const el=document.getElementById(id);
+      el.textContent='--';
+      el.closest('.kpi')?.classList.add('pending');
+    });
+    document.getElementById('v-pbr-pct').textContent='준비중';
+    document.getElementById('v-per-d').textContent='준비중';
+    document.getElementById('v-div-d').textContent='준비중';
+    document.getElementById('pct-pin').style.left='50%';
+    return;
+  }
   const q=p=>arr[Math.floor(arr.length*p)];
   mkChart('ch-pbr',{animationDuration:1200,
     tooltip:{...tipBase,trigger:'axis',valueFormatter:x=>fmt(x,3)},
@@ -622,6 +706,10 @@ function renderValuation(d){
 
 /* ── Ⅵ 섹터 트리맵 ── */
 function renderSector(d){
+  if(isPending(d,'sectors')){
+    renderSkeleton('ch-tree','섹터 히트맵 준비중','섹터별 시가총액과 등락률 데이터를 수집하는 중입니다.');
+    return;
+  }
   const items=d.sectors.map(s=>({name:s.name,value:s.cap,chg:s.chg,
     itemStyle:{color:heat(s.chg)},
     label:{formatter:[`{n|${s.name}}`,`{c|${sign(s.chg)}${fmt(s.chg,1)}%}`].join('\n'),
@@ -640,6 +728,12 @@ function renderSector(d){
 /* ── Ⅶ 리스크 ── */
 function renderRisk(d){
   const r=d.risk;
+  if(isPending(d,'risk')){
+    renderSkeleton('ch-margin','신용융자 준비중','금투협 신용융자잔고 데이터를 수집하는 중입니다.');
+    renderSkeleton('ch-short','공매도 비중 준비중','KRX 공매도 거래비중 데이터를 수집하는 중입니다.');
+    renderSkeleton('ch-vk','VKOSPI 준비중','변동성 데이터를 수집하는 중입니다.');
+    return;
+  }
   const lineOpt=(data,color,unit,dec)=>({animationDuration:1000,
     tooltip:{...tipBase,trigger:'axis',valueFormatter:v=>fmt(v,dec)+unit},
     grid:{left:44,right:12,top:12,bottom:22},
