@@ -9,11 +9,16 @@ collect_daily.py — 장 마감 후 일 1회 갱신 데이터 수집
 
 실행 권장 시각: KST 18:30 이후 (KRX 일별 데이터 확정 후)
 """
+import contextlib
+import io
 import json, os, datetime, traceback
 import requests
 
+from data_contract import merge_daily_contract, next_export_release_label
+
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "daily.json")
 CUSTOMS_KEY = os.environ.get("CUSTOMS_API_KEY", "")
+REPORTED_FAILURES = set()
 
 def kst_today():
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
@@ -31,19 +36,47 @@ def biz_days(n):
 def safe(fn, *a, **kw):
     try:
         return fn(*a, **kw)
-    except Exception:
-        traceback.print_exc()
+    except Exception as exc:
+        name = getattr(fn, "__name__", str(fn))
+        if name not in REPORTED_FAILURES:
+            REPORTED_FAILURES.add(name)
+            if os.environ.get("DEBUG_COLLECTORS"):
+                traceback.print_exc()
+            else:
+                print(f"{name} failed: {exc}")
         return None
+
+def call_source(fn, *a, **kw):
+    if os.environ.get("DEBUG_COLLECTORS"):
+        return fn(*a, **kw)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return fn(*a, **kw)
+
+def date_label(value):
+    try:
+        return value.strftime("%-m/%-d") if os.name != "nt" else value.strftime("%m/%d")
+    except Exception:
+        return str(value)
+
+def labels_from_index(index, fallback_len):
+    try:
+        return [date_label(d) for d in index.date]
+    except Exception:
+        return [date_label(d) for d in biz_days(fallback_len)]
 
 # ── Ⅱ 수급 ────────────────────────────────────
 def collect_flow():
     from pykrx import stock
     days = biz_days(20)
     s, e = days[0].strftime("%Y%m%d"), days[-1].strftime("%Y%m%d")
-    df = stock.get_market_trading_value_by_date(s, e, "KOSPI")  # 단위: 원
+    df = call_source(stock.get_market_trading_value_by_date, s, e, "KOSPI")  # 단위: 원
+    if df is None or df.empty:
+        return None
     eok = lambda col: [round(v / 1e8) for v in df[col]]         # → 억원
-    dates = [d.strftime("%-m/%-d") if os.name != "nt" else d.strftime("%m/%d")
-             for d in df.index.date]
+    required = ["기관합계", "개인"]
+    if not all(col in df for col in required) or not ("외국인합계" in df or "외국인" in df):
+        return None
+    dates = labels_from_index(df.index, len(df))
     # 외국인 보유비중: 시총 상위집계로 근사 (KRX 전체 통계는 Phase 1에서 정밀화)
     return {
         "dates": dates,
@@ -51,7 +84,7 @@ def collect_flow():
         "inst": eok("기관합계"),
         "indiv": eok("개인"),
         "pension": eok("연기금") if "연기금" in df else [0] * len(df),
-        "fhold": [],  # TODO Phase 1: get_exhaustion_rates_of_foreign_investment 누적
+        "fhold": [0] * len(df),  # TODO Phase 1: 외국인 보유비중 정밀 수집
     }
 
 # ── Ⅲ 수출 잠정치 ─────────────────────────────
@@ -68,24 +101,19 @@ def collect_export():
     return None
 
 def next_release_label():
-    t = kst_today()
-    d = t.day
-    if d < 11:   return f"{t.month}월 11일 (1~10일 누계)"
-    if d < 21:   return f"{t.month}월 21일 (1~20일 누계)"
-    nxt = (t.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
-    return f"{nxt.month}월 1일 (월간 잠정)"
+    return next_export_release_label()
 
 # ── Ⅳ 시장 체력 ───────────────────────────────
 def collect_breadth():
     from pykrx import stock
     days = biz_days(40)
-    adr, ups, downs = [], None, None
+    adr, ups, downs, flat = [], 0, 0, 0
     hi52, lo52 = [], []
     up_hist, dn_hist = [], []
     for d in days:
         ds = d.strftime("%Y%m%d")
-        df = safe(stock.get_market_ohlcv, ds, market="KOSPI")
-        if df is None or df.empty:
+        df = safe(call_source, stock.get_market_ohlcv, ds, market="KOSPI")
+        if df is None or df.empty or "등락률" not in df:
             continue
         chg = df["등락률"]
         u, dn = int((chg > 0).sum()), int((chg < 0).sum())
@@ -94,7 +122,9 @@ def collect_breadth():
             adr.append(round(sum(up_hist[-20:]) / max(1, sum(dn_hist[-20:])) * 100, 1))
         ups, downs = u, dn
         flat = int((chg == 0).sum())
-    # 52주 신고/신저: 최근 20일치는 무거우므로 금일만 정밀 계산, 히스토리는 누적 저장 (Phase 1)
+    if not adr:
+        return None
+    # 52주 신고/신저: 최근 20일치는 무거우므로 히스토리는 추후 누적 저장
     return {
         "adr": adr, "adr_now": adr[-1] if adr else None,
         "up_cnt": ups, "down_cnt": downs, "flat_cnt": flat,
@@ -106,8 +136,18 @@ def collect_valuation():
     from pykrx import stock
     end = kst_today().strftime("%Y%m%d")
     start = (kst_today() - datetime.timedelta(days=365 * 10)).strftime("%Y%m%d")
-    df = stock.get_index_fundamental(start, end, "1001", freq="m")  # KOSPI 월간
+    df = call_source(stock.get_index_fundamental, start, end, "1001")  # KOSPI
+    if df is None or df.empty:
+        return None
+    if not all(col in df for col in ["PBR", "PER", "배당수익률"]):
+        return None
+    try:
+        df = df.resample("ME").last()
+    except Exception:
+        df = df.tail(120)
     pbr = [round(float(v), 3) for v in df["PBR"] if v > 0]
+    if not pbr:
+        return None
     dates = [d.strftime("%y.%m") for d in df.index]
     now = df.iloc[-1]
     rank = sum(1 for v in pbr if v < now["PBR"]) / len(pbr)
@@ -134,7 +174,9 @@ def collect_sectors():
     out = []
     for tk, name in SECTOR_TICKERS.items():
         try:
-            df = stock.get_index_ohlcv((kst_today()-datetime.timedelta(days=10)).strftime("%Y%m%d"), d, tk)
+            df = call_source(stock.get_index_ohlcv, (kst_today()-datetime.timedelta(days=10)).strftime("%Y%m%d"), d, tk)
+            if df is None or df.empty or len(df) < 2:
+                continue
             chg = round(float(df["종가"].iloc[-1] / df["종가"].iloc[-2] - 1) * 100, 2)
             out.append({"name": name, "cap": float(df["거래대금"].iloc[-1]) / 1e8, "chg": chg})
         except Exception:
@@ -150,32 +192,39 @@ def collect_risk():
     risk = {"dates": dates, "margin": [], "short_ratio": [], "vkospi": []}
     # 공매도 비중 (pykrx shorting API)
     try:
-        sh = stock.get_shorting_value_by_date(s, e, "KOSPI")
-        risk["short_ratio"] = [round(float(v), 2) for v in sh["비중"]] if "비중" in sh else []
-    except Exception:
-        traceback.print_exc()
+        sh = call_source(stock.get_shorting_value_by_date, s, e, "KOSPI")
+        if sh is not None and not sh.empty and "비중" in sh:
+            risk["short_ratio"] = [round(float(v), 2) for v in sh["비중"]]
+    except Exception as exc:
+        print(f"get_shorting_value_by_date failed: {exc}")
     # TODO Phase 1: 금투협 신용융자잔고 스크래핑 / VKOSPI (KRX 파생 지수)
     return risk
 
 # ──────────────────────────────────────────────
 def main():
-    prev = {}
+    prev = merge_daily_contract()
     try:
         with open(OUT, encoding="utf-8") as f:
-            prev = json.load(f)
+            prev = merge_daily_contract(json.load(f))
     except Exception:
         pass
 
     out = {"updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    degraded = []
     for key, fn in [("flow", collect_flow), ("export", collect_export),
                     ("breadth", collect_breadth), ("valuation", collect_valuation),
                     ("sectors", collect_sectors), ("risk", collect_risk)]:
         val = safe(fn)
-        out[key] = val if val else prev.get(key)   # 실패 시 직전 값 유지
-    if out.get("export") is None and prev.get("export"):
-        out["export"] = prev["export"]
+        if val:
+            out[key] = val
+        else:
+            degraded.append(key)
+            out[key] = prev.get(key)   # 실패 시 직전/기본 계약 값 유지
     if isinstance(out.get("export"), dict):
         out["export"]["next_release"] = next_release_label()
+    out["status"] = "DEGRADED" if degraded else "LIVE"
+    out["degraded_sources"] = degraded
+    out = merge_daily_contract(out, previous=prev)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:

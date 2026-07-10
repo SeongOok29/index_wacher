@@ -372,10 +372,58 @@ const MOCK = {
 };
 
 /* ── 데이터 로더: JSON 우선, 실패 시 목데이터 ── */
+function isObj(v){return v&&typeof v==='object'&&!Array.isArray(v);}
+function hasList(v){return Array.isArray(v)&&v.length>0;}
+function deepMerge(def,src){
+  if(src==null)return structuredClone(def);
+  if(Array.isArray(def))return hasList(src)?structuredClone(src):structuredClone(def);
+  if(isObj(def)){
+    const out=structuredClone(def);
+    if(!isObj(src))return out;
+    Object.keys(src).forEach(k=>{out[k]=k in out?deepMerge(out[k],src[k]):structuredClone(src[k]);});
+    return out;
+  }
+  return src??def;
+}
+function sameLen(o,keys){if(!isObj(o))return false;
+  const lens=keys.map(k=>Array.isArray(o[k])?o[k].length:0);
+  return lens.every(Boolean)&&new Set(lens).size===1;}
+function mergeRows(defRows,srcRows,key='id'){
+  const map=new Map((Array.isArray(srcRows)?srcRows:[]).filter(isObj).map(r=>[r[key],r]));
+  return defRows.map(def=>{
+    const row=deepMerge(def,map.get(def[key]));
+    if(typeof row.px!=='number')row.px=def.px;
+    if(typeof row.chg!=='number')row.chg=def.chg;
+    if(!hasList(row.spark))row.spark=def.spark;
+    return row;
+  });
+}
+function normalizeHourly(raw){
+  const h=deepMerge(MOCK.hourly,raw||{});
+  h.tickers=mergeRows(MOCK.hourly.tickers,h.tickers);
+  h.leads=mergeRows(MOCK.hourly.leads,h.leads);
+  if(!hasList(h.macro))h.macro=structuredClone(MOCK.hourly.macro);
+  return h;
+}
+function normalizeDaily(raw){
+  const d=deepMerge(MOCK.daily,raw||{});
+  if(!sameLen(d.flow,['dates','foreign','inst','indiv','pension','fhold']))d.flow=structuredClone(MOCK.daily.flow);
+  if(!sameLen(d.export,['labels','yoy','semi','kospi']))d.export=structuredClone(MOCK.daily.export);
+  if(!isObj(d.breadth)||!hasList(d.breadth.adr)||!hasList(d.breadth.hi52)||!hasList(d.breadth.lo52))d.breadth=structuredClone(MOCK.daily.breadth);
+  if(!sameLen(d.valuation,['dates','pbr']))d.valuation=structuredClone(MOCK.daily.valuation);
+  if(!hasList(d.sectors))d.sectors=structuredClone(MOCK.daily.sectors);
+  if(!sameLen(d.risk,['dates','margin','short_ratio','vkospi']))d.risk=structuredClone(MOCK.daily.risk);
+  return d;
+}
 async function loadJSON(path){try{const r=await fetch(path,{cache:'no-store'});if(!r.ok)throw 0;return await r.json();}catch(e){return null;}}
 async function boot(){
-  const hourly = await loadJSON('data/hourly.json') || (markStale('DEMO'),MOCK.hourly);
-  const daily  = await loadJSON('data/daily.json')  || MOCK.daily;
+  const hourlyRaw = await loadJSON('data/hourly.json');
+  const dailyRaw  = await loadJSON('data/daily.json');
+  const hourly = normalizeHourly(hourlyRaw);
+  const daily  = normalizeDaily(dailyRaw);
+  const dataStatus = !hourlyRaw || !dailyRaw ? 'DEMO' :
+    (hourlyRaw.status==='DEGRADED'||dailyRaw.status==='DEGRADED' ? 'DEGRADED' : null);
+  if(dataStatus)markStale(dataStatus);
   renderHeader(hourly);
   renderHero(hourly); renderFlow(daily); renderGlobal(hourly,daily);
   renderBreadth(daily); renderValuation(daily); renderSector(daily); renderRisk(daily);
@@ -405,6 +453,7 @@ function sparkOpt(data,color){return{animationDuration:900,grid:{left:0,right:0,
 
 /* ── 숫자 카운트업 ── */
 function countUp(el,target,dec){
+  if(target==null||Number.isNaN(Number(target))){el.textContent='--';return;}
   if(matchMedia('(prefers-reduced-motion: reduce)').matches){el.textContent=fmt(target,dec);return;}
   const t0=performance.now(),dur=800,from=target*0.985;
   function step(t){const p=Math.min(1,(t-t0)/dur),e=1-Math.pow(1-p,3);
@@ -455,10 +504,14 @@ function renderFlow(d){
     k.insertAdjacentHTML('beforeend',
       `<div class="kpi"><div class="l">${l} 순매수</div>
        <div class="v ${cls(v)}">${sign(v)}${fmt(v/10000,1)}조</div>
-       <div class="d">${v>0?'매수 우위':'매도 우위'}</div></div>`);});
+       <div class="d">${v>0?'매수 우위':v<0?'매도 우위':'중립 / 데이터 대기'}</div></div>`);});
+  if(f.foreign.every(v=>v===0)){
+    document.getElementById('flow-note').textContent='투자자별 수급 데이터 대기 중입니다. 수집 성공 시 20일 누적 흐름으로 자동 갱신됩니다.';
+  }else{
   const streak=(()=>{let n=0;for(let i=f.foreign.length-1;i>=0&&Math.sign(f.foreign[i])==Math.sign(f.foreign.at(-1));i--)n++;return n;})();
   document.getElementById('flow-note').textContent=
     `외국인 ${streak}일 연속 ${f.foreign.at(-1)>0?'순매수':'순매도'} — 20일 누적 ${fmt(fSum/10000,1)}조원. 수급 주도권은 ${Math.abs(fSum)>Math.abs(pSum)?'외국인':'개인'}에게 있습니다.`;
+  }
   mkChart('ch-fhold',{animationDuration:900,grid:{left:40,right:8,top:8,bottom:20},
     tooltip:{...tipBase,trigger:'axis',valueFormatter:v=>fmt(v,2)+'%'},
     xAxis:{type:'category',data:f.dates,...axisBase,axisLabel:{...axisBase.axisLabel,interval:5}},

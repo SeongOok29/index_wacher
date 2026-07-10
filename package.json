@@ -1,0 +1,11 @@
+{
+  "name": "index-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test:ui": "playwright test tests/dashboard-smoke.spec.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1"
+  }
+}
